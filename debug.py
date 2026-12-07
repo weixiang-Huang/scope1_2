@@ -6,6 +6,7 @@ import re
 import os
 import plotly.express as px
 import datetime
+import numpy as np 
 
 # 設定網頁介面
 st.set_page_config(page_title="ESG 溫室氣體統計平台", layout="wide")
@@ -251,14 +252,20 @@ TWSE_INDUSTRY_DICT = {
 # ✅ 拿掉快取裝飾器，每次網頁重新整理都會強制去硬碟讀取最新 CSV
 def load_csv_data():
     df = pd.read_csv("esg_database.csv")
-    df['股票代號'] = df['股票代號'].astype(str)
-    df['年度'] = df['年度'].astype(int) # 強制年度為整數
+    df['股票代號'] = df['股票代號'].astype(str).str.strip()
+    df['年度'] = df['年度'].astype(int)
+    for col in ['範疇一(噸)', '範疇二(噸)', '範疇三(噸)']:
+        df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
     
-    def format_industry(ind):
-        code = TWSE_INDUSTRY_DICT.get(ind, "99")
-        return f"[{code}] {ind}"
-        
-    df['標準產業分類'] = df['產業類別'].apply(format_industry)
+    df['範疇一二(噸)'] = df['範疇一(噸)'] + df['範疇二(噸)']
+    
+    # 增加 YoY 計算
+    df = df.sort_values(['股票代號', '年度'])
+    df['前一年一二排放'] = df.groupby('股票代號')['範疇一二(噸)'].shift(1)
+    df['年變動率(%)'] = ((df['範疇一二(噸)'] - df['前一年一二排放']) / df['前一年一二排放']) * 100
+    df['異動警示'] = np.where((df['年變動率(%)'].abs() > 30) & (df['前一年一二排放'] > 0), "⚠️ 變動劇烈", "穩定")
+    
+    df['標準產業分類'] = df['產業類別'].apply(lambda ind: f"[{TWSE_INDUSTRY_DICT.get(ind, '99')}] {ind}")
     return df
 
 df = load_csv_data()
@@ -365,7 +372,7 @@ if not filtered_df.empty:
     st.subheader(f"🏆 碳排放量 Top {top_n} 專業分析圖表")
     
     # 建立三個分頁
-    tab1, tab2, tab3 = st.tabs(["🏭 廠區排放排行 (範疇一+二)", "🔗 供應鏈排行 (範疇三)", "🕵️‍♂️ 漂綠異常稽核"])
+    tab1, tab2, tab3, tab4 = st.tabs(["🏭 廠區排放排行 (範疇一+二)", "🔗 供應鏈排行 (範疇三)", "🕵️‍♂️ 漂綠異常稽核" ,"🔄 年度趨勢比較"])
     
     # 視角一：範疇一+二 排名 (包含所有公司)
     with tab1:
@@ -439,6 +446,15 @@ if not filtered_df.empty:
                 st.success("🎉 目前群體中，沒有發現明顯名次退步的嫌疑公司。")
         else:
             st.info("需要有兩家以上的公司申報範疇三，才能進行雷達分析。")
+    with tab4:
+        st.markdown("#### 🔄 企業排碳年成長率分析 (YoY)")
+        yoy_df = filtered_df[filtered_df['前一年一二排放'] > 0].copy()
+        if not yoy_df.empty:
+            fig4 = px.bar(yoy_df.sort_values('年變動率(%)', ascending=False), x='公司名稱', y='年變動率(%)', color='異動警示', color_discrete_map={"⚠️ 變動劇烈": "red", "穩定": "green"})
+            st.plotly_chart(fig4, use_container_width=True)
+            st.dataframe(yoy_df[['公司名稱', '範疇一二(噸)', '前一年一二排放', '年變動率(%)', '異動警示']], use_container_width=True)            
+        else:
+            st.info("尚無足夠的跨年度資料進行比較。")
 else:
     st.warning("⚠️ 目前篩選條件下無符合的公司資料。")
 
@@ -449,7 +465,7 @@ st.subheader("📝 完整詳細資料表")
 display_df = filtered_df[[
     '年度', '股票代號', '公司名稱', '標準產業分類', 
     '範疇一(噸)', '範疇二(噸)', '範疇三(噸)', 
-    '範疇一二佔比(%)', '範疇三佔比(%)', '佔比落差', # 🌟 百分比加回來了
+    '範疇一二佔比(%)', '範疇三佔比(%)', '前一年一二排放', '年變動率(%)', '異動警示', '佔比落差', 
     '一二排碳名次', '範疇三名次', '名次落差(正值為嫌疑)'
 ]]
 
@@ -464,10 +480,12 @@ st.dataframe(
         '佔比落差': '{:.2f}%',
         '一二排碳名次': '{:.0f}',
         '範疇三名次': '{:.0f}',
-        '名次落差(正值為嫌疑)': '{:.0f}'
-    }, na_rep="未申報")
+        '名次落差(正值為嫌疑)': '{:.0f}','前一年一二排放': '{:,.0f}', '年變動率(%)': '{:+.2f}%'
+    }, na_rep="無歷史資料")
+    .map(lambda x: 'background-color: #ffcccc' if x == "⚠️ 變動劇烈" else '', subset=['異動警示'])
 
 # 🌟 改成針對「名次落差」上色，且用 Reds (白色到深紅色)，退步越多的越紅！
-    .background_gradient(subset=['名次落差(正值為嫌疑)'], cmap='Reds', vmin=0),    use_container_width=True,
-    hide_index=True
+.background_gradient(subset=['年變動率(%)'], cmap='RdYlGn_r', vmin=-50, vmax=50)
+    .background_gradient(subset=['名次落差(正值為嫌疑)'], cmap='Reds', vmin=0),
+    use_container_width=True, hide_index=True
 )
